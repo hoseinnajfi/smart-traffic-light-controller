@@ -1,7 +1,8 @@
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
+#include <TM1637Display.h>
 
-// 3 x 74HC595
+// 4 x 74HC595 (the 4th one drives the pedestrian crossings)
 #define PIN_DATA  23
 #define PIN_CLOCK 18
 #define PIN_LATCH 5
@@ -10,9 +11,14 @@
 #define SW_NIGHT  19
 
 // order everywhere: north, east, south, west
-const int BTN_EM[4]  = { 25, 26, 27, 14 };
 const int CAR_PIN[4] = { 34, 35, 32, 33 };
-const char DIR[] = "NESW";
+
+// countdown displays (Iranian style), shared CLK.
+// north and south always move together, so they share one DIO line (same for east and west)
+#define CD_CLK 13
+TM1637Display cdRed[2]   = { TM1637Display(CD_CLK, 16), TM1637Display(CD_CLK, 2) };   // N-S, E-W
+TM1637Display cdGreen[2] = { TM1637Display(CD_CLK, 17), TM1637Display(CD_CLK, 15) };  // N-S, E-W
+const uint16_t STRAIGHT[2] = { 0x05, 0x0A };
 
 #define MAX_CARS   20
 #define T_LEFT     5000
@@ -20,7 +26,6 @@ const char DIR[] = "NESW";
 #define T_ALLRED   1500
 #define T_WALK     7000
 #define T_WALK_END 4000
-#define T_EMERG    8000
 
 // green mask: bit 0-3 straight, bit 4-7 left turn, bit 8 pedestrians
 #define WALK 0x100
@@ -32,7 +37,6 @@ enum State { GREEN, YELLOW, ALLRED, NIGHT };
 struct Plan {
   uint16_t mask;
   int phase;      // -1 if it is not a normal phase
-  int em;         // -1 if no emergency
   bool night;
 };
 
@@ -50,15 +54,14 @@ Status shared;
 
 // used only by controlTask
 State state = ALLRED;
-Plan cur = { 0, -1, -1, false };
-Plan nxt = { 0, -1, -1, false };
+Plan cur = { 0, -1, false };
+Plan nxt = { 0, -1, false };
 int lastPhase = 3;
 uint32_t since = 0, duration = T_ALLRED;
-uint8_t emPending = 0;
 bool pedPending = false;
 
-void IRAM_ATTR onButton(void *arg) {
-  int id = (int)(intptr_t)arg;    // 0-3 emergency, 4 pedestrian
+void IRAM_ATTR onButton() {       // pedestrian button
+  int id = 0;
   BaseType_t woken = pdFALSE;
   xQueueSendFromISR(btnQueue, &id, &woken);
   if (woken) portYIELD_FROM_ISR();
@@ -74,12 +77,10 @@ uint32_t greenTime(int phase) {
 }
 
 Plan choose() {
-  for (int d = 0; d < 4; d++)
-    if (emPending & (1 << d)) return { (uint16_t)(0x11 << d), -1, d, false };
-  if (pedPending && cur.mask != WALK) return { WALK, -1, -1, false };
-  if (digitalRead(SW_NIGHT) == LOW) return { 0, -1, -1, true };
+  if (pedPending && cur.mask != WALK) return { WALK, -1, false };
+  if (digitalRead(SW_NIGHT) == LOW) return { 0, -1, true };
   int p = (lastPhase + 1) % 4;
-  return { PHASE[p], p, -1, false };
+  return { PHASE[p], p, false };
 }
 
 void enter(State s, uint32_t ms) {
@@ -93,10 +94,6 @@ void startNext() {
   if (cur.night) {
     enter(NIGHT, 0);
     Serial.println("NIGHT");
-  } else if (cur.em >= 0) {
-    emPending &= ~(1 << cur.em);
-    enter(GREEN, T_EMERG);
-    Serial.printf("EMERGENCY %c\n", DIR[cur.em]);
   } else if (cur.mask == WALK) {
     pedPending = false;
     enter(GREEN, T_WALK);
@@ -117,24 +114,17 @@ void updateState() {
   bool timeUp = millis() - since >= duration;
   switch (state) {
     case GREEN:
-      if (cur.em >= 0 && (emPending & (1 << cur.em))) {   // same side again
-        emPending &= ~(1 << cur.em);
-        since = millis();
-      } else if (timeUp || (emPending && cur.em < 0)) {
-        leave();
-      }
+      if (timeUp) leave();
       break;
     case YELLOW:
       if (timeUp) enter(ALLRED, T_ALLRED);
       break;
     case ALLRED:
       if (!timeUp) break;
-      // an ambulance may have arrived while we were waiting
-      if (emPending && nxt.em < 0 && !(cur.mask & nxt.mask)) nxt = choose();
       startNext();
       break;
     case NIGHT:
-      if (emPending || pedPending || digitalRead(SW_NIGHT) == HIGH) leave();
+      if (pedPending || digitalRead(SW_NIGHT) == HIGH) leave();
       break;
   }
 }
@@ -152,7 +142,7 @@ void showLights() {
     bool y = ending & (1 << d);
     bool r = !g && !y;
     bool l = (green & (0x10 << d)) || ((ending & (0x10 << d)) && blink);
-    if (cur.night && state == NIGHT) {
+    if (cur.night && state == NIGHT) {     // main: blinking yellow, minor: blinking red
       y = main && blink;
       r = !main && blink;
     } else if (cur.night && state == YELLOW && main) {
@@ -162,17 +152,100 @@ void showLights() {
     out |= (uint32_t)(r | y << 1 | g << 2 | l << 3) << (d * 4);
   }
 
+  // pedestrian crossings, one on each side (Iranian style): people cross a road
+  // while its cars are stopped, i.e. north/south crossings walk during E-W straight
+  // and east/west crossings during N-S straight. Green blinks for the last 3 s.
+  // The pedestrian button still gives every crossing a walk at once.
   bool walkEnd = ending & WALK;
-  bool walk = (green & WALK) || (walkEnd && blink);
-  bool stop = !(green & WALK) && !walkEnd;
-  out |= (uint32_t)(stop | walk << 1) << 16;
-  if (state == GREEN && cur.em >= 0 && blink) out |= 1UL << 18;
+  int32_t left = (int32_t)duration - (int32_t)(millis() - since);
+  for (int d = 0; d < 4; d++) {
+    uint16_t freeMask = PHASE[d % 2 == 0 ? 2 : 0];
+    bool mine = state == GREEN && cur.mask == freeMask;
+    bool allowed = (green & WALK) || walkEnd || mine;     // red stays off while green blinks
+    bool ending3 = walkEnd || (mine && left <= 3000);
+    bool walk = allowed && (!ending3 || blink);
+    bool off = cur.night && state == NIGHT;
+    bool stop = !allowed && !off;
+    out |= (uint32_t)(stop | walk << 1) << (24 + d * 2);
+  }
 
   digitalWrite(PIN_LATCH, LOW);
+  shiftOut(PIN_DATA, PIN_CLOCK, MSBFIRST, out >> 24);
   shiftOut(PIN_DATA, PIN_CLOCK, MSBFIRST, out >> 16);
   shiftOut(PIN_DATA, PIN_CLOCK, MSBFIRST, out >> 8);
   shiftOut(PIN_DATA, PIN_CLOCK, MSBFIRST, out);
   digitalWrite(PIN_LATCH, HIGH);
+}
+
+// simulated choose(): what comes after `c` if nothing new is pressed
+bool predictNext(const Plan &c, int lp, bool &ped, Plan &n) {
+  if (ped && c.mask != WALK) { n = { WALK, -1, false }; return true; }
+  if (digitalRead(SW_NIGHT) == LOW) return false;
+  int p = (lp + 1) % 4;
+  n = { PHASE[p], p, false };
+  return true;
+}
+
+// ms until the straight lights in `bits` turn green (-1 = unknown)
+int32_t untilGreen(uint16_t bits) {
+  int32_t acc = (int32_t)duration - (int32_t)(millis() - since);
+  if (acc < 0) acc = 0;
+  State s = state;
+  Plan c = cur, n = nxt;
+  int lp = lastPhase;
+  bool ped = pedPending;
+  for (int i = 0; i < 12; i++) {
+    switch (s) {
+      case GREEN:
+        if (!predictNext(c, lp, ped, n)) return -1;
+        s = YELLOW;
+        acc += c.mask == WALK ? T_WALK_END : T_YELLOW;
+        break;
+      case YELLOW:
+        s = ALLRED;
+        acc += T_ALLRED;
+        break;
+      case ALLRED:
+        if (n.night) return -1;
+        c = n;
+        if (c.mask & bits) return acc;
+        if (c.mask == WALK) { ped = false; acc += T_WALK; }
+        else { lp = c.phase; acc += greenTime(lp); }
+        s = GREEN;
+        break;
+      default:
+        return -1;
+    }
+  }
+  return -1;
+}
+
+void showNum(TM1637Display &d, int &last, int v) {
+  if (v == last) return;          // only write when the number changes
+  last = v;
+  if (v < 0) d.clear();
+  else d.showNumberDec(min(v, 99), false, 2, 2);
+}
+
+void showCountdown() {
+  static int lastR[2] = { -2, -2 }, lastG[2] = { -2, -2 };
+  // no countdown in night mode
+  bool off = state == NIGHT || cur.night;
+  for (int a = 0; a < 2; a++) {
+    int red = -1, green = -1;
+    bool mine = cur.mask & STRAIGHT[a];
+    if (!off) {
+      if (state == GREEN && mine) {
+        green = ((int32_t)duration - (int32_t)(millis() - since) + 999) / 1000;
+        if (green < 0) green = 0;
+      } else if (!(state == YELLOW && mine)) {
+        int32_t u = untilGreen(STRAIGHT[a]);
+        if (u >= 0) red = (u + 999) / 1000;
+      }
+    }
+    showNum(cdRed[a], lastR[a], red);
+    showNum(cdGreen[a], lastG[a], green);
+  }
 }
 
 void updateStatus() {
@@ -181,7 +254,6 @@ void updateStatus() {
   if (state == YELLOW) strcpy(shared.title, "CHANGING");
   else if (state == ALLRED) strcpy(shared.title, "ALL RED");
   else if (state == NIGHT) strcpy(shared.title, "NIGHT MODE");
-  else if (cur.em >= 0) snprintf(shared.title, 21, "EMERGENCY %c", DIR[cur.em]);
   else if (cur.mask == WALK) strcpy(shared.title, "PEDESTRIANS");
   else strcpy(shared.title, PHASE_NAME[cur.phase]);
   shared.left = max(left, 0);
@@ -194,11 +266,11 @@ void controlTask(void *) {
   for (;;) {
     int id;
     while (xQueueReceive(btnQueue, &id, 0)) {
-      if (id < 4) emPending |= 1 << id;
-      else if (cur.mask != WALK || state == ALLRED) pedPending = true;
+      if (cur.mask != WALK || state == ALLRED) pedPending = true;
     }
     updateState();
     showLights();
+    showCountdown();
     updateStatus();
     vTaskDelayUntil(&t, pdMS_TO_TICKS(50));
   }
@@ -244,19 +316,22 @@ void setup() {
   pinMode(PIN_LATCH, OUTPUT);
   pinMode(SW_NIGHT, INPUT_PULLUP);
   pinMode(BTN_PED, INPUT_PULLUP);
-  for (int i = 0; i < 4; i++) pinMode(BTN_EM[i], INPUT_PULLUP);
 
   lcd.init();
   lcd.backlight();
+  for (int a = 0; a < 2; a++) {
+    cdRed[a].setBrightness(7);
+    cdGreen[a].setBrightness(7);
+    cdRed[a].clear();
+    cdGreen[a].clear();
+  }
 
   lock = xSemaphoreCreateMutex();
   btnQueue = xQueueCreate(16, sizeof(int));
   nxt = choose();
   since = millis();
 
-  for (int i = 0; i < 4; i++)
-    attachInterruptArg(digitalPinToInterrupt(BTN_EM[i]), onButton, (void *)(intptr_t)i, FALLING);
-  attachInterruptArg(digitalPinToInterrupt(BTN_PED), onButton, (void *)4, FALLING);
+  attachInterrupt(digitalPinToInterrupt(BTN_PED), onButton, FALLING);
 
   xTaskCreate(controlTask, "control", 4096, NULL, 3, NULL);
   xTaskCreate(sensorTask, "sensor", 2048, NULL, 2, NULL);
